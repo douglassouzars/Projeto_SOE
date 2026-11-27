@@ -1,0 +1,6 @@
+# Dados do bot do Alerta de Queda.
+# Copie este arquivo para ~/telegram.conf (FORA do repositório) e preencha.
+# Nunca envie o arquivo preenchido ao GitHub: o token é a senha do bot.
+
+TELEGRAM_BOT_TOKEN="COLE_AQUI_O_TOKEN"
+CHAT_ID="COLE_AQUI_O_CHAT_ID"

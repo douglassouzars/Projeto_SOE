@@ -25,6 +25,10 @@ Uso na RASPBERRY PI (sem tela: a imagem vai para o navegador do notebook):
   No notebook, abra  http://yuri-pi.local:8080
   (botão na página = reaprende o fundo; Ctrl+C no terminal = sai)
 
+Alerta pelo TELEGRAM (queda grave -> foto no celular):
+  python3 silhueta.py --exposicao 150 --web 8080 --telegram
+  Requer alerta_queda.sh nesta pasta e ~/telegram.conf com o token e o chat.
+
 IMPORTANTE: ao iniciar, deixe a área filmada VAZIA por 3 s (o programa
 aprende como é o chão sem ninguém). Depois entre em cena.
 """
@@ -591,6 +595,37 @@ def abre_camera(args):
 
 
 # --------------------------------- Programa ---------------------------------
+# ------------------------------ alerta (Telegram) ------------------------------
+SCRIPT_ALERTA = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "alerta_queda.sh")
+
+
+def legenda_alerta(info):
+    """Texto que acompanha a foto no Telegram."""
+    como = "rápida" if info["tipo"] == "rapida" else "lenta (ex.: tontura)"
+    estado = "IMÓVEL" if info["imovel"] else "movendo-se"
+    return (f"⚠️ QUEDA GRAVE detectada em {time.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+            f"Pessoa no chão há {info['tempo_no_chao_s']:.0f} s, {estado}.\n"
+            f"Queda {como}.")
+
+
+def envia_telegram(foto, legenda):
+    """Envia em uma thread separada: a detecção não para enquanto a mensagem
+    sai (o script tenta de novo se a rede falhar, o que pode levar ~1 min)."""
+    if not os.path.isfile(SCRIPT_ALERTA):
+        print(f"[TELEGRAM] script não encontrado: {SCRIPT_ALERTA}")
+        return
+
+    def tarefa():
+        r = subprocess.run(["bash", SCRIPT_ALERTA, foto, legenda],
+                           capture_output=True, text=True)
+        saida = (r.stdout + r.stderr).strip().splitlines()
+        print(f"[TELEGRAM] {saida[-1] if saida else 'sem resposta'}")
+
+    threading.Thread(target=tarefa, daemon=True).start()
+    print("[TELEGRAM] enviando alerta...")
+
+
 def main():
     global TEMPO_CRITICO_S, COOLDOWN_ALERTA_S, QUEDA_LENTA_S
     ap = argparse.ArgumentParser()
@@ -608,7 +643,13 @@ def main():
                     help="grava a imagem CRUA da câmera durante o teste ao vivo")
     ap.add_argument("--web", type=int, default=None, metavar="PORTA",
                     help="sem janelas: transmite a imagem para o navegador")
+    ap.add_argument("--telegram", action="store_true",
+                    help="na queda GRAVE, envia a foto ao Telegram pelo "
+                         "alerta_queda.sh (token e chat em ~/telegram.conf)")
     args = ap.parse_args()
+    if args.telegram and args.video:
+        print("[TELEGRAM] desligado ao reproduzir vídeo (evita alertas de teste).")
+        args.telegram = False
     if args.teste:
         TEMPO_CRITICO_S = 5.0
         QUEDA_LENTA_S = 8.0          # no teste, queda lenta após 8 s no chão
@@ -633,9 +674,12 @@ def main():
               f"{'IMÓVEL' if info['imovel'] else 'movendo-se'} "
               f"(mov={info['movimento']})")
         if tipo == "queda_grave":
-            foto = os.path.join(tempfile.gettempdir(), "queda.jpg")
+            foto = os.path.join(tempfile.gettempdir(),
+                                time.strftime("queda_%Y%m%d_%H%M%S.jpg"))
             cv2.imwrite(foto, on_evento.quadro)
             print(f"[EVENTO] foto salva em {foto}")
+            if args.telegram:
+                envia_telegram(foto, legenda_alerta(info))
     on_evento.quadro = None
 
     sil = Silhueta(compensar=args.exposicao is None)
