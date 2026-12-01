@@ -25,6 +25,10 @@ Uso na RASPBERRY PI (sem tela: a imagem vai para o navegador do notebook):
   No notebook, abra  http://yuri-pi.local:8080
   (botão na página = reaprende o fundo; Ctrl+C no terminal = sai)
 
+Alerta pelo TELEGRAM (queda grave -> foto no celular):
+  python3 silhueta.py --exposicao 150 --web 8080 --telegram
+  Requer alerta_queda.sh nesta pasta e ~/telegram.conf com o token e o chat.
+
 IMPORTANTE: ao iniciar, deixe a área filmada VAZIA por 3 s (o programa
 aprende como é o chão sem ninguém). Depois entre em cena.
 """
@@ -51,6 +55,10 @@ APRENDER_FUNDO_S = 3.0           # depois, aprende o fundo por 3 s
 AREA_MAX = 0.60                  # mancha > 60% do quadro não é pessoa: fundo mudou
                                  # (câmera baixa: pessoa em pé chega a ~40-50%)
 FUNDO_MUDOU_S = 8.0              # fundo errado E imagem PARADA por 8 s -> reaprende
+FANTASMA_S = 45.0                # mancha PARADA por 45 s, sem nada se mexendo e sem
+                                 # queda em andamento = "fantasma" (fundo aprendido com algo
+                                 # que depois saiu, ex.: cadeira) -> reaprende o fundo.
+                                 # Maior que QUEDA_LENTA_S: quem caiu é pego antes.
 IMAGEM_PARADA = 0.01             # < 1% dos pixels mudando = ninguém se mexendo
                                  # (se há alguém se mexendo, NÃO reaprende: senão
                                  #  a pessoa vira parte do fundo)
@@ -58,6 +66,9 @@ JANELA_REF_S = 30.0              # referência "em pé" = áreas compactas dos �
 PERCENTIL_REF = 20               # usa as MENORES (em pé < sentado < agachado)
 TAXA_APRENDIZADO = 0.0005        # em IDLE: fundo se adapta devagar (luz, objetos)
 AREA_MIN = 0.004                 # mancha < 0,4% do quadro = ruído, ignora (calibrar no teto)
+PEDACO_MIN = 0.002               # pedaços menores que 0,2% (ruído) não entram no grupo
+DIST_GRUPO = 20                  # px (em 320x240): pedaços mais próximos que isso = mesma pessoa
+                                 # (cam_brio8: bermuda da cor do chão abria um vão de ~25 px)
 VAR_MIN_FUNDO = 60               # variância mínima do fundo (desvio ~8 níveis)
                                  # (teste2: manchas de ruído com 0,5-1,9%; pessoa
                                  #  deitada no canto oposto ~8%)
@@ -67,9 +78,13 @@ QUADRO_CORROMPIDO = 0.5          # >50% dos pixels mudando de um quadro p/ outro
 ALONG_EM_PE = 2.0                # alongamento <= 2,0 -> "em pé" (mancha redonda)
 ALONG_DEITADO = 2.6              # alongamento >= 2,6 -> "deitado" (histerese)
 ALONG_DEITADO_CORTADO = 1.7      # idem p/ corpo cortado pela borda (só queda lenta)
-AREA_CORTADO_MIN = 0.15          # ...e só se a mancha for grande (pessoa, não ruído)
+AREA_CORTADO_MIN = 0.25          # ...e só se a mancha for grande: deitado cortado ~0,31 (cam_brio6);
+                                 # braço esticado perto da lente ~0,17-0,21 (cam_brio8, alarme falso)
 ALONG_RECUPERA = 2.3             # levantou = 3 s seguidos com alongamento <= 2,3
 RAZAO_AREA_DEITADO = 0.5         # deitado ocupa >= metade da área em pé
+AREA_DEITADO_MIN = 0.04          # deitado exige >= 4% da imagem: um BRAÇO (0,6%) ou um
+                                 # gato não são pessoa deitada (teste ao vivo de 27/11:
+                                 # o braço, fino e comprido, disparou alarme falso)
 # Calibração (teste real, 17/11): deitado = alongamento 3,3–3,7 mas ÁREA
 # PARECIDA com a de pé (1,0–1,3x). Motivo: perspectiva. Em pé, cabeça e
 # ombros ficam bem mais PERTO da lente e aparecem ampliados; deitado, o corpo
@@ -79,7 +94,8 @@ RAZAO_AREA_DEITADO = 0.5         # deitado ocupa >= metade da área em pé
 
 JANELA_QUEDA_S = 1.5             # em pé -> deitado em até 1,5 s = QUEDA
                                  # (deitar-se devagar leva mais tempo)
-CONFIRMA_S = 0.5                 # precisa PERMANECER deitado 0,5 s p/ confirmar
+CONFIRMA_S = 1.0                 # precisa PERMANECER deitado 1 s p/ confirmar (0,5 s deixava
+                                 # passar o braço esticado inteiro na imagem por um instante, cam_brio8)
 QUEDA_LENTA_S = 20.0            # deitado no chão por 20 s seguidos = queda LENTA
                                 # (tontura: a pessoa cede aos poucos; não depende
                                 #  da velocidade). Câmera NÃO pode ver cama/sofá.
@@ -126,6 +142,8 @@ class Silhueta:
         self.total_quadros = 0
         self.reinicia()
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.kernel_grupo = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * DIST_GRUPO + 1, 2 * DIST_GRUPO + 1))
 
     def reinicia(self):
         self.fundo = cv2.createBackgroundSubtractorMOG2(
@@ -166,6 +184,36 @@ class Silhueta:
         self.ganho = 0.5 * self.ganho + 0.5 * alvo          # suaviza
         return cv2.convertScaleAbs(peq, alpha=self.ganho)
 
+    def agrupa(self, mascara, contornos):
+        """Junta os PEDAÇOS da pessoa numa só silhueta.
+
+        Roupa de cor parecida com o chão some da máscara e parte o corpo em
+        pedaços (cam_brio7, 132 s: deitado, mas camisa e bermuda viraram
+        "buracos" e a maior mancha era só o tronco, 8% da imagem, alongamento
+        1,2). Pedaços a menos de ~DIST_GRUPO px uns dos outros formam um grupo;
+        vale o grupo com mais área. Devolve (contorno, área): o contorno é o
+        fecho convexo do grupo (para o retângulo e o alongamento) e a área é a
+        soma das áreas preenchidas dos pedaços (como antes, sem o vão entre
+        eles)."""
+        validos = [k for k in contornos
+                   if cv2.contourArea(k) >= PEDACO_MIN * LARG * ALT]
+        if len(validos) <= 1:
+            c = max(contornos, key=cv2.contourArea)
+            return c, cv2.contourArea(c) / (LARG * ALT)
+        so = np.zeros_like(mascara)
+        cv2.drawContours(so, validos, -1, 255, cv2.FILLED)
+        grupos = cv2.dilate(so, self.kernel_grupo)
+        n, rotulos = cv2.connectedComponents(grupos)
+        melhor, melhor_area = None, -1.0
+        for g in range(1, n):
+            membros = [k for k in validos
+                       if rotulos[k[0][0][1], k[0][0][0]] == g]
+            a = sum(cv2.contourArea(k) for k in membros)
+            if a > melhor_area:
+                melhor, melhor_area = membros, a
+        c = cv2.convexHull(np.vstack(melhor))
+        return c, melhor_area / (LARG * ALT)
+
     def processa(self, quadro, taxa):
         peq = cv2.resize(quadro, (LARG, ALT))
         peq = self.compensa_brilho(peq, taxa)
@@ -200,8 +248,7 @@ class Silhueta:
         contornos, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL,
                                         cv2.CHAIN_APPROX_SIMPLE)
         if contornos:
-            c = max(contornos, key=cv2.contourArea)
-            area = cv2.contourArea(c) / (LARG * ALT)
+            c, area = self.agrupa(mascara, contornos)
             if area > AREA_MAX:
                 m.fundo_mudou = True     # luz mudou / câmera mexeu / fundo errado
             elif area >= AREA_MIN:
@@ -262,7 +309,8 @@ class FSM:
         em_pe = m.along <= ALONG_EM_PE
         # DEITADO: mancha alongada E bem maior que a pessoa em pé.
         ref = self.area_ref
-        deitado = m.along >= ALONG_DEITADO and (ref is None or m.area >= RAZAO_AREA_DEITADO * ref)
+        deitado = (m.along >= ALONG_DEITADO and m.area >= AREA_DEITADO_MIN
+                   and (ref is None or m.area >= RAZAO_AREA_DEITADO * ref))
         return em_pe, deitado
 
     def passo(self, m, t):
@@ -591,8 +639,39 @@ def abre_camera(args):
 
 
 # --------------------------------- Programa ---------------------------------
+# ------------------------------ alerta (Telegram) ------------------------------
+SCRIPT_ALERTA = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "alerta_queda.sh")
+
+
+def legenda_alerta(info):
+    """Texto que acompanha a foto no Telegram."""
+    como = "rápida" if info["tipo"] == "rapida" else "lenta (ex.: tontura)"
+    estado = "IMÓVEL" if info["imovel"] else "movendo-se"
+    return (f"⚠️ QUEDA GRAVE detectada em {time.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+            f"Pessoa no chão há {info['tempo_no_chao_s']:.0f} s, {estado}.\n"
+            f"Queda {como}.")
+
+
+def envia_telegram(foto, legenda):
+    """Envia em uma thread separada: a detecção não para enquanto a mensagem
+    sai (o script tenta de novo se a rede falhar, o que pode levar ~1 min)."""
+    if not os.path.isfile(SCRIPT_ALERTA):
+        print(f"[TELEGRAM] script não encontrado: {SCRIPT_ALERTA}")
+        return
+
+    def tarefa():
+        r = subprocess.run(["bash", SCRIPT_ALERTA, foto, legenda],
+                           capture_output=True, text=True)
+        saida = (r.stdout + r.stderr).strip().splitlines()
+        print(f"[TELEGRAM] {saida[-1] if saida else 'sem resposta'}")
+
+    threading.Thread(target=tarefa, daemon=True).start()
+    print("[TELEGRAM] enviando alerta...")
+
+
 def main():
-    global TEMPO_CRITICO_S, COOLDOWN_ALERTA_S, QUEDA_LENTA_S
+    global TEMPO_CRITICO_S, COOLDOWN_ALERTA_S, QUEDA_LENTA_S, FANTASMA_S
     ap = argparse.ArgumentParser()
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--video", default=None, help="(opcional) arquivo de vídeo")
@@ -608,8 +687,15 @@ def main():
                     help="grava a imagem CRUA da câmera durante o teste ao vivo")
     ap.add_argument("--web", type=int, default=None, metavar="PORTA",
                     help="sem janelas: transmite a imagem para o navegador")
+    ap.add_argument("--telegram", action="store_true",
+                    help="na queda GRAVE, envia a foto ao Telegram pelo "
+                         "alerta_queda.sh (token e chat em ~/telegram.conf)")
     args = ap.parse_args()
+    if args.telegram and args.video:
+        print("[TELEGRAM] desligado ao reproduzir vídeo (evita alertas de teste).")
+        args.telegram = False
     if args.teste:
+        FANTASMA_S = 15.0
         TEMPO_CRITICO_S = 5.0
         QUEDA_LENTA_S = 8.0          # no teste, queda lenta após 8 s no chão
         COOLDOWN_ALERTA_S = 20.0     # no teste, alertas seguidos não ficam bloqueados 5 min
@@ -633,9 +719,12 @@ def main():
               f"{'IMÓVEL' if info['imovel'] else 'movendo-se'} "
               f"(mov={info['movimento']})")
         if tipo == "queda_grave":
-            foto = os.path.join(tempfile.gettempdir(), "queda.jpg")
+            foto = os.path.join(tempfile.gettempdir(),
+                                time.strftime("queda_%Y%m%d_%H%M%S.jpg"))
             cv2.imwrite(foto, on_evento.quadro)
             print(f"[EVENTO] foto salva em {foto}")
+            if args.telegram:
+                envia_telegram(foto, legenda_alerta(info))
     on_evento.quadro = None
 
     sil = Silhueta(compensar=args.exposicao is None)
@@ -748,6 +837,21 @@ def laco(cap, sil, fsm, on_evento, web, fps_video, args):
         # Fundo errado por muito tempo (luz mudou, câmera mexeu): reaprende
         # sozinho, mas só fora de uma queda em andamento.
         auto_reaprender = False
+        # FANTASMA (cam_brio7): o programa começou com a pessoa sentada numa
+        # cadeira sob a câmera; o fundo foi aprendido com ela. Quando saíram,
+        # ficou uma "mancha" parada que nunca sumia (o aprendizado congela
+        # enquanto há mancha) e se juntava a tudo que entrava depois.
+        parado = (m.detectado and not aprendendo and m.mov_global < IMAGEM_PARADA
+                  and m.movimento < LIMIAR_IMOVEL)
+        # (Uma pessoa caída e parada não chega aqui: a queda lenta a põe em
+        #  MONITORANDO após QUEDA_LENTA_S, antes de FANTASMA_S.)
+        if parado and fsm.estado == Estado.IDLE:
+            laco.t_fantasma = laco.t_fantasma or t
+            if t - laco.t_fantasma >= FANTASMA_S:
+                print("[fundo] mancha parada há muito tempo (fantasma); reaprendendo o fundo...")
+                auto_reaprender = True
+        else:
+            laco.t_fantasma = None
         if m.fundo_mudou and not aprendendo and m.mov_global < IMAGEM_PARADA:
             t_fundo_mudou = t_fundo_mudou or t
             if fsm.estado == Estado.IDLE and t - t_fundo_mudou >= FUNDO_MUDOU_S:
@@ -808,6 +912,7 @@ def laco(cap, sil, fsm, on_evento, web, fps_video, args):
 laco.gravador = None
 laco.alguem_em_cena = False
 laco.t_visto = -1e9
+laco.t_fantasma = None
 
 
 if __name__ == "__main__":
